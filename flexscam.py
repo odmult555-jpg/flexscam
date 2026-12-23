@@ -1015,6 +1015,20 @@ class BroadcastMixin:
     def bc_running(self):
         return self.bc_task is not None and not self.bc_task.done()
 
+    def bc_link(self, ent, msg_id=None):
+        """Ссылка на чат (и на сообщение, если оно есть)."""
+        tail = f"/{msg_id}" if msg_id else ""
+        name = getattr(ent, "username", None) or next(
+            (u.username for u in (getattr(ent, "usernames", None) or []) if getattr(u, "active", True)), None)
+        if name:
+            return f"https://t.me/{name}{tail}"
+        kind = type(ent).__name__
+        if kind.startswith("Channel"):  # приватный канал/супергруппа: откроется только у участников
+            return f"https://t.me/c/{ent.id}/{msg_id or 1}"
+        if kind == "User":
+            return f"tg://user?id={ent.id}"
+        return "без ссылки (обычная приватная группа)"
+
     async def bc_say(self, text):
         await self.say(self.bc_reply or self.me_id, text)
 
@@ -1153,11 +1167,12 @@ class BroadcastMixin:
             name = utils.get_display_name(ent)
             try:
                 sent = await self.bc_send_one(ent, msg)
-                self.bc["tracked"].append({"chat": utils.get_peer_id(ent), "msg": sent.id, "title": name, "ts": time.time()})
+                self.bc["tracked"].append({"chat": utils.get_peer_id(ent), "msg": sent.id, "title": name, "ts": time.time(),
+                                           "link": self.bc_link(ent, sent.id)})
                 self.bc_save()
                 ok += 1
             except Exception as e:
-                failed.append(f"{name}: {type(e).__name__}")
+                failed.append(f"{name}: {type(e).__name__}\n{self.bc_link(ent)}")
             if i < len(chats) - 1:
                 await asyncio.sleep(random.uniform(s["delay_min"], s["delay_max"]))
         report = f"Круг завершён: отправлено {ok} из {len(chats)}."
@@ -1188,7 +1203,8 @@ class BroadcastMixin:
         if t in self.bc["tracked"]:
             self.bc["tracked"].remove(t)
             self.bc_save()
-            await self.bc_notify(f"⚠️ Сообщение удалено из чата «{t['title']}» (id {t['msg']}).")
+            await self.bc_notify(f"⚠️ Сообщение удалено из чата «{t['title']}» (id {t['msg']})."
+                                 + (f"\n{t['link']}" if t.get("link") else ""))
 
     async def bc_on_deleted(self, ev):
         for mid in ev.deleted_ids:
