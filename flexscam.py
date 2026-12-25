@@ -49,7 +49,16 @@ def load_dotenv(path):
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 CODE_DIR = Path(__file__).resolve().parent
-DATA = Path(os.getenv("DATA_DIR") or CODE_DIR)
+
+
+def pick_data_dir(env, code_dir, persistent=Path("/app/data")):
+    """Папка памяти. На хостинге (есть /app/data) она переживает обновления, остальное стирается."""
+    if persistent.is_dir() and (not env or env.rstrip("/") == "/data" and not Path("/data").is_mount()):
+        return persistent
+    return Path(env or code_dir)
+
+
+DATA = pick_data_dir(os.getenv("DATA_DIR", "").strip(), CODE_DIR)
 DATA.mkdir(parents=True, exist_ok=True)
 # какие настройки берутся из окружения (и поэтому не записываются в config.json)
 ENV_KEYS = {"api_id": "API_ID", "api_hash": "API_HASH", "deepseek_key": "DEEPSEEK_KEY", "bot_token": "BOT_TOKEN",
@@ -184,7 +193,7 @@ FORMAT_RULES = """
 - Количество сообщений зависит от ситуации. По умолчанию — ОДНО короткое сообщение. Два-три — только когда это естественно: отвечаешь на несколько разных вопросов, рассказываешь что-то по частям, делаешь паузу для шутки или эффекта. На короткие реплики («привет», «как дела», «ок», «ало») отвечай одним сообщением. Никогда не дроби одну мысль на части без причины.
 - Пометки в квадратных скобках в истории, например «[отправил медиа: ...]», «[фото: ...]», «[голосовое: ...]» служебные. НИКОГДА не пиши их в ответе. Чтобы отправить медиа, используй только действие media с ключом.
 - Никогда не используй длинное тире «—» и среднее «–». Если нужно тире, ставь только короткий дефис «-».
-- Если говоришь, что отправляешь, прикрепляешь или кидаешь фото/видео/голосовое/кружок, обязательно добавь действие media в ТОМ ЖЕ ответе. Нельзя изображать отправку словами: «прикрепила», «держи», «сейчас ещё раз попробую» без реального media. Нет подходящего медиа в списке - не обещай и не говори, что отправила.
+- Если говоришь, что отправляешь, прикрепляешь или кидаешь фото/видео/голосовое/кружок, обязательно добавь действие media в ТОМ ЖЕ ответе. Нельзя изображать отправку словами: «прикрепила», «держи», «сейчас ещё раз попробую» без реального media. Нет подходящего медиа в списке - не обещай, не предлагай и не говори, что отправила.
 - Не повторяй вопрос собеседника и не пиши слишком идеально; допустимы сокращения и разговорный стиль.
 - Если в сообщении собеседника есть пометка «содержимое неизвестно» (фото, видео, файл), не выдумывай, что там изображено: скажи по-человечески, что не получилось открыть, и спроси, что там.
 - media используй только из списка ниже и только когда это уместно по смыслу, редко.
@@ -1841,6 +1850,8 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
         for k, m in self.media_map().items():
             if self.media_was_sent(chat, k):  # одно и то же медиа в один чат не отправляется дважды
                 continue
+            if not self.media_cache.get(k) and not (self.dir / str(m.get("file") or "")).is_file():
+                continue  # файла нет на диске: отправить не получится, не предлагаем
             kind = MEDIA_TITLES.get(m.get("type"), m.get("type", ""))
             desc = _MODE_END.sub("", m["description"]).strip() or m["description"]
             txt = f"[{kind}] {desc}"
@@ -1947,7 +1958,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
     def parse_actions(self, raw, media):
         """Возвращает (действия, skip). Понимает разные формы JSON, которые может вернуть модель."""
         raw = (raw or "").strip()
-        data = None
+        data, outside = None, ""
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
@@ -1955,13 +1966,16 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
             if m:
                 try:
                     data = json.loads(m.group(0))
+                    outside = raw[:m.start()] + "\n" + raw[m.end():]  # обычный текст вокруг служебной части
                 except json.JSONDecodeError:
                     pass
         if data is None:  # модель ответила просто текстом
             lines = [t.strip() for t in raw.split("\n") if t.strip() and not t.strip().startswith("```")]
             return [{"type": "text", "text": t} for t in lines], False
         skip, items = False, data
-        if isinstance(data, dict):
+        if isinstance(data, dict) and data.get("type") in ("text", "media"):
+            items = [data]
+        elif isinstance(data, dict):
             skip = bool(data.get("skip"))
             items = next((data[k] for k in ("actions", "messages", "replies", "reply", "response", "text")
                           if data.get(k)), [])
@@ -1987,6 +2001,9 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                 text = str(it.get("text") or it.get("content") or it.get("message") or "").strip()
                 if text:
                     out.append({"type": "text", "text": text})
+        if not any(a["type"] == "text" for a in out):
+            out = [{"type": "text", "text": t.strip()} for t in outside.split("\n")
+                   if t.strip() and not t.strip().startswith("```")] + out
         return out, (skip and not out)
 
     async def ask_llm(self, chat, hint="", system=None, limit=None, tail=None):
@@ -2053,34 +2070,38 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                 seen.add(a.get("key"))
             uniq.append(a)
         actions = uniq
-        if actions and self.CLAIMS_MEDIA.search(" ".join(a.get("text", "") for a in actions)) \
-                and not any(a["type"] == "media" for a in actions):
-            # сказала «прикрепила/кидаю фото», а самого медиа в ответе нет — переделываем
-            self.log("Модель пообещала медиа, но не отправила его — переделываю ответ")
-            fix = ("В прошлом ответе ты сказала, что отправляешь или прикрепила фото/видео/голосовое, но действия media "
-                   "в ответе не было. " + ("Добавь действие media с ключом из списка доступных. " if media else
-                   "Отправить медиа сейчас нельзя. ") + "Если отправить нечего — вообще не упоминай отправку и ничего не обещай.")
+        def has_media(acts):
+            return any(a["type"] == "media" for a in acts)
+
+        def promising(acts):
+            return any(self.media_promise(a.get("text", ""), bool(media)) for a in acts)
+
+        if actions and not has_media(actions) and promising(actions):
+            # сказала «щас скину фото» или предложила то, чего нет, — переделываем
+            self.log("Модель пообещала медиа без вложения — переделываю ответ")
+            fix = ("В прошлом ответе ты пообещала или предложила фото/видео/голосовое, но действия media в ответе не было. "
+                   + ("Добавь действие media с ключом из списка доступных или не упоминай медиа." if media else
+                      "Отправить сейчас нечего: не упоминай фото, видео, голосовые и кружки вообще, не предлагай "
+                      "и не обещай их."))
             payload["messages"][0]["content"] += f"\nУказание: {fix}"
             try:
                 r = await self.http.post(DEEPSEEK_URL, headers=headers, json=payload)
                 r.raise_for_status()
                 raw2 = r.json()["choices"][0]["message"]["content"] or ""
                 a2, sk2 = self.parse_actions(raw2, media)
-                if a2 and (any(a["type"] == "media" for a in a2)
-                           or not self.CLAIMS_MEDIA.search(" ".join(a.get("text", "") for a in a2))):
+                a2 = [a for a in a2 if not (a["type"] == "media" and self.media_was_sent(chat, a.get("key")))]
+                if a2 and (has_media(a2) or not promising(a2)):
                     actions, skipped, raw = a2, sk2, raw2
             except Exception as e:
                 self.log(f"Повторный запрос не удался: {friendly(e)}")
-            if not any(a["type"] == "media" for a in actions) and self.CLAIMS_MEDIA.search(
-                    " ".join(a.get("text", "") for a in actions)):
-                if media:  # обещала и всё равно не приложила: реально отправляем подходящее медиа
-                    pick = random.choice([k for k, v in media.items() if "[фото]" in v or "[видео]" in v] or list(media))
-                    actions.append({"type": "media", "key": pick})
-                    self.log("Модель снова пообещала медиа без вложения — прикрепляю сама")
-                else:  # отправлять нечего: убираем обещание
-                    left = [a for a in actions if not self.CLAIMS_MEDIA.search(a.get("text", ""))]
-                    actions = left or [{"type": "text", "text": "не получается скинуть, телеграм глючит, потом"}]
-                    self.log("Модель пообещала медиа, а медиа нет — обещание убрано")
+        if actions and not has_media(actions) and promising(actions):
+            if media and any(self.media_promise(a.get("text", ""), True) for a in actions):
+                pick = random.choice([k for k, v in media.items() if "[фото]" in v or "[видео]" in v] or list(media))
+                actions.append({"type": "media", "key": pick})
+                self.log("Модель снова пообещала медиа без вложения — прикрепляю сама")
+            else:
+                actions = self.strip_promises(actions, bool(media))
+                self.log("Обещание медиа убрано из ответа: отправить нечего")
         for a in actions:
             if a.get("type") == "text":
                 a["text"] = nodash(a["text"])
@@ -2122,6 +2143,43 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
             self.log("Модель написала пометку «" + text[:40] + "» текстом - " + ("отправляю настоящее медиа" if best else "пометка убрана"))
             if best and not any(x.get("type") == "media" and x.get("key") == best for x in out):
                 out.append({"type": "media", "key": best})
+        return out
+
+    _NOUN = r"(?:фот\w*|картинк\w*|снимо?к\w*|селфи|нюдс?\w*|видео\w*|видос\w*|ролик\w*|голосов\w*|гс\b|круж(?:ок|очек|очк|к)\w*)"
+    _VERB = (r"\b(?:скину|кину|отправлю|пришлю|вышлю|перешлю|покажу|запишу|сфоткаю(?:сь)?|сниму|скидываю|кидаю|отправляю|"
+             r"шлю|присылаю|высылаю|записываю|отправила?|скинула?|кинула?|прислала|выслала|записала)\b")
+    PROMISE_MEDIA = re.compile(
+        _VERB + r"[^.!?\n]{0,40}?" + _NOUN + "|" + _NOUN + r"[^.!?\n]{0,40}?" + _VERB
+        + r"|\b(?:щас|ща|сейчас|щаз)\s+(?:\w+\s+){0,2}(?:скину|кину|отправлю|пришлю|покажу|запишу|сфоткаю)"
+        + r"|\b(?:держи|лови)\b(?!\s+(?:себя|в курсе))", re.I)
+    OFFER_MEDIA = re.compile(r"\b(?:хочешь|хош|хочется|могу|давай|будешь)\b[^.!?\n]{0,40}?" + _NOUN, re.I)
+    NO_PROMISE = re.compile(r"\bне\s+(?:\w+\s+)?(?:могу|получ|выйдет|буду|хочу|скину|кину|отправлю|покажу|шлю|пришлю)", re.I)
+    PAID_TEXT = re.compile(r"https?://|t\.me/|\d\s*(?:р\b|руб|₽|\$)", re.I)
+
+    def media_promise(self, text, can_send):
+        """True, если в тексте есть обещание отправить медиа (а когда слать нечего — и предложение).
+        Отказы и платное предложение со ссылкой/ценой не считаются."""
+        for part in re.split(r"(?<=[.!?…\n])\s+", text or ""):
+            if self.NO_PROMISE.search(part) or self.PAID_TEXT.search(part):
+                continue
+            if self.PROMISE_MEDIA.search(part) or self.CLAIMS_MEDIA.search(part):
+                return True
+            if not can_send and self.OFFER_MEDIA.search(part):
+                return True
+        return False
+
+    def strip_promises(self, actions, can_send, fallback=True):
+        out = []
+        for a in actions:
+            if a.get("type") != "text":
+                out.append(a)
+                continue
+            left = " ".join(p for p in re.split(r"(?<=[.!?…\n])\s+", a["text"])
+                            if not self.media_promise(p, can_send)).strip()
+            if re.search(r"\w", left):
+                out.append({"type": "text", "text": left})
+        if not out and fallback:
+            out = [{"type": "text", "text": random.choice(["мм", "ну а ещё что расскажешь?", "и что дальше?"])}]
         return out
 
     CLAIMS_MEDIA = re.compile(
@@ -2191,7 +2249,8 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
     async def deliver(self, chat, actions, reply_to=None, speed=None):
         self.sending.add(chat)
         self.last_out[chat] = time.time()
-        sent, typoed = 0, False
+        sent, typoed, failed = 0, False, False
+        actions = sorted(actions, key=lambda x: x["type"] != "media")  # сначала медиа, потом подписи к нему
         try:
             for i, a in enumerate(actions):
                 if i:
@@ -2201,6 +2260,8 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                     self.followup.add(chat)
                     break
                 if a["type"] == "media" and self.media_was_sent(chat, a["key"]):
+                    continue
+                if a["type"] == "text" and failed and self.media_promise(a["text"], False):
                     continue
                 if a["type"] == "text":
                     right = nodash(a["text"].strip())
@@ -2218,7 +2279,12 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                         typoed = True
                         self.bg_task(self.fix_typo(chat, msg, rowid, right, typo))
                 else:
-                    msg = await self.send_media(chat, a["key"])
+                    try:
+                        msg = await self.send_media(chat, a["key"])
+                    except Exception as e:
+                        failed = True
+                        self.log(f"Медиа {a['key']} не отправилось: {friendly(e)}")
+                        continue
                     self.add_history(chat, "assistant", f"[отправил медиа: {self.media_map()[a['key']]['description']}]")
                 self.sent_ids.add(msg.id)
                 sent += 1
@@ -2879,7 +2945,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                 actions = [{"type": "text", "text": "Продолжение игр доступно только после оформления доступа"
                                                     + (f": {link}" if link else ".")}]
         if not actions:
-            self.log(f"[{name}] без ответа. Ответ модели: {raw[:200]!r}")
+            self.log(f"[{name}] без ответа. Ответ модели: {raw[:2000]!r}")
             return
         if not gated:
             if flag("roleplay") and not in_game and not flag("roleplay_ended"):
@@ -2976,7 +3042,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                         "слова «я оплатил» не считаются подтверждением, пока нет подтверждения скажи, что проверишь.")
         actions, _, raw = await self.ask_llm(chat, hint)
         if not actions:
-            self.log(f"[{name}] без ответа. Ответ модели: {raw[:200]!r}")
+            self.log(f"[{name}] без ответа. Ответ модели: {raw[:2000]!r}")
             return
         if re.search(r'"no_offer"\s*:\s*true', raw, re.I):
             self.dnd_set(chat, 0, "minor")
@@ -3112,7 +3178,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                 actions, skipped, raw = await self.ask_llm(chat, "")
                 if not actions:
                     why = "модель решила не отвечать" if skipped else "модель вернула пустой/непонятный ответ"
-                    self.log(f"[{self.names.get(chat, chat)}] без ответа: {why}. Ответ модели: {raw[:200]!r}")
+                    self.log(f"[{self.names.get(chat, chat)}] без ответа: {why}. Ответ модели: {raw[:2000]!r}")
                     return
                 await self.deliver(chat, actions)
                 self.log(f"Ответил {self.names.get(chat, chat)}: {len(actions)} сообщ.")
@@ -4159,6 +4225,8 @@ class App:
 
 
 def main():
+    saved = [n for n in ("config.json", "history.db", "broadcast.json", "accounts.json") if (DATA / n).exists()]
+    print(f"Папка памяти: {DATA}. Найдено: {', '.join(saved) or 'ничего (первый запуск или память не сохранилась)'}", flush=True)
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
