@@ -8,6 +8,7 @@ memory/, media/, broadcast.json, а у каждого аккаунта своя 
 import asyncio
 import base64
 import contextvars
+import copy
 import io
 import json
 import os
@@ -438,7 +439,8 @@ ADMIN_HELP = """Команды (пишите их в «Избранное» ил
 /folders — пронумерованный список ваших папок
 /rset folder 3 — выбрать папку; /rchats — какие чаты в ней видны
 /rset delay 120 180 — пауза между чатами, сек; /rset repeat on|off; /rset round 30 60 — пауза между кругами, мин
-/rset alert @имя — кому писать об удалённых сообщениях (me — себе)
+/rset alert @имя — кому присылать уведомления (me — себе)
+/notify — какие уведомления присылать (/notify 2 off); получатель может писать это вам в личку
 /add — режим добавления: всё присланное попадёт в пул, в конце /done
 /list — пул, /del N — убрать №N, /clear — очистить
 /rstart — запустить, /rstop — остановить, /rstatus — состояние
@@ -923,6 +925,8 @@ class AdminMixin:
                     return await self.say(chat, f"Канал покупок: {cur} (записей: {n})\n/purchases ССЫЛКА — подключить или обновить")
                 await self.say(chat, "⏳ Читаю канал покупок…")
                 await self.say(chat, await self.purchases_sync(None if arg in ("sync", "обновить") else arg))
+            elif cmd in ("notify", "уведомления"):
+                await self.notify_cmd(chat, arg.split())
             elif cmd == "forget":
                 await self.cmd_forget(chat, arg)
             elif cmd == "people":
@@ -998,6 +1002,18 @@ def _ftitle(f):
     return getattr(t, "text", t)
 
 
+NOTIFY_KINDS = [("deleted", "Удаление сообщения в чате"),
+                ("gate_fail", "Не удалось подписаться на канал"),
+                ("round_done", "Круг рассылки завершён"),
+                ("removed", "Чат убран из папки рассылки"),
+                ("errors", "Ошибки рассылки и DeepSeek")]
+# ошибки, после которых подписаться уже не выйдет (временные лимиты и сбои сети сюда не входят)
+GATE_FINAL = {"InviteHashExpiredError", "InviteHashInvalidError", "InviteHashEmptyError", "UsernameNotOccupiedError",
+              "UsernameInvalidError", "ChannelPrivateError", "ChannelInvalidError", "ChannelsTooMuchError",
+              "UserChannelsTooMuchError", "UserBannedInChannelError", "UserKickedError", "UsersTooMuchError",
+              "ValueError"}
+
+
 class BroadcastMixin:
     """Рассылка в чаты из папки Telegram. Состояние (пул, настройки, отслеживание) хранится в broadcast.json."""
 
@@ -1015,6 +1031,7 @@ class BroadcastMixin:
         self.bc_task = None
         self.bc_reply = None
         self.bc_watch = None
+        self.bc_removed, self.err_sent = set(), {}
 
     def bc_save(self):
         tmp = self.bc_file.with_suffix(".tmp")
@@ -1041,7 +1058,100 @@ class BroadcastMixin:
     async def bc_say(self, text):
         await self.say(self.bc_reply or self.me_id, text)
 
-    async def bc_notify(self, text):
+    def notify_on(self, kind):
+        return bool(self.bc["settings"].get("notify", {}).get(kind, True))
+
+    def is_alert_user(self, sender_id, username):
+        target = str(self.bc["settings"]["alert"]).strip()
+        if target.lstrip("-").isdigit():
+            return int(target) == sender_id
+        return target != "me" and bool(username) and target.lstrip("@").lower() == username.lower()
+
+    async def notify_cmd(self, chat, args):
+        """/notify — список; /notify 2 off — выключить; /notify all on — включить всё."""
+        if args:
+            ref, word = args[0].lower(), (args[1].lower() if len(args) > 1 else "")
+            if ref in ("all", "все", "всё"):
+                keys = [k for k, _ in NOTIFY_KINDS]
+            elif ref.isdigit() and 1 <= int(ref) <= len(NOTIFY_KINDS):
+                keys = [NOTIFY_KINDS[int(ref) - 1][0]]
+            else:
+                keys = []
+            if not keys or word not in TRUE_WORDS | FALSE_WORDS:
+                return await self.say(chat, "Пример: /notify 2 off или /notify all on. Список: /notify")
+            cur = dict(self.bc["settings"].get("notify", {}))
+            cur.update({k: word in TRUE_WORDS for k in keys})
+            self.bc["settings"]["notify"] = cur
+            self.bc_save()
+        rows = [f"{i}. {'✅' if self.notify_on(k) else '❌'} {label}" for i, (k, label) in enumerate(NOTIFY_KINDS, 1)]
+        await self.say(chat, "Уведомления:\n" + "\n".join(rows)
+                       + "\n\nВыключить: /notify 2 off\nВключить: /notify 2 on\nВсе сразу: /notify all off")
+
+    async def bc_fail(self, text):
+        """Проблема рассылки: ответ тому, кто запускал, и уведомление получателю."""
+        await self.bc_say(text)
+        if str(self.bc["settings"]["alert"]).strip() != "me":
+            await self.bc_notify("errors", text)
+
+    async def bc_remove_from_folder(self, chat_id):
+        """Убирает чат из папки рассылки и достаёт из архива. None — чата в папке нет."""
+        from telethon import types, utils
+        from telethon.tl.functions.messages import UpdateDialogFilterRequest
+        from telethon.tl.functions.folders import EditPeerFoldersRequest
+        from telethon.tl.types import InputFolderPeer
+        fid = self.bc["settings"]["folder_id"]
+        folder = next((f for f in await self.bc_filters() if f.id == fid), None)
+        if folder is None:
+            return None
+
+        def same(p):
+            try:
+                return utils.get_peer_id(p) == chat_id
+            except Exception:
+                return False
+
+        dialog = None
+        for d in await self.client.get_dialogs():
+            if utils.get_peer_id(d.entity) == chat_id:
+                dialog = d
+                break
+        listed = any(same(p) for p in list(folder.include_peers or []) + list(folder.pinned_peers or []))
+        by_type = False
+        if dialog is not None and isinstance(folder, types.DialogFilter):
+            probe = copy.copy(folder)  # архив, прочитанность и звук не должны мешать проверке
+            probe.exclude_archived = probe.exclude_read = probe.exclude_muted = False
+            by_type = (self.bc_category_match(probe, dialog, time.time())
+                       and not any(same(p) for p in folder.exclude_peers or []))
+        if not listed and not by_type:
+            return None
+
+        folder.include_peers = [p for p in folder.include_peers or [] if not same(p)]
+        folder.pinned_peers = [p for p in folder.pinned_peers or [] if not same(p)]
+        if by_type:
+            folder.exclude_peers = list(folder.exclude_peers or []) + [await self.client.get_input_entity(chat_id)]
+        self.bc_removed.add(chat_id)  # в текущем круге туда уже не писать
+        name = utils.get_display_name(dialog.entity) if dialog else str(chat_id)
+        link = self.bc_link(dialog.entity) if dialog else ""
+        lines = []
+        if dialog is not None and dialog.archived:
+            try:
+                peer = await self.client.get_input_entity(chat_id)
+                await self.client(EditPeerFoldersRequest([InputFolderPeer(peer=peer, folder_id=0)]))
+                lines.append("Достал из архива.")
+            except Exception as e:
+                lines.append(f"Не смог достать из архива: {type(e).__name__}")
+        try:
+            await self.client(UpdateDialogFilterRequest(id=folder.id, filter=folder))
+            head = f"🗂 Чат «{name}» убран из папки «{_ftitle(folder)}»: не получилось подписаться."
+        except Exception as e:
+            head = (f"⚠️ Не смог убрать чат «{name}» из папки «{_ftitle(folder)}»: {type(e).__name__}. "
+                    "В текущем круге пропускаю.")
+        return "\n".join([head] + lines + ([link] if link else []))
+
+    async def bc_notify(self, kind, text):
+        if not self.notify_on(kind):
+            self.log("Уведомление выключено: " + text.split("\n")[0])
+            return
         target = str(self.bc["settings"]["alert"]).strip()
         try:
             if target == "me":
@@ -1160,20 +1270,24 @@ class BroadcastMixin:
         fid = s["folder_id"]
         chats, missing = await self.bc_folder_chats(fid) if fid is not None else (None, 0)
         if chats is None:
-            await self.bc_say("Папка не выбрана или не найдена. Список: /folders, выбор: /rset folder НОМЕР")
+            await self.bc_fail("Папка не выбрана или не найдена. Список: /folders, выбор: /rset folder НОМЕР")
             return False
         if not chats:
-            await self.bc_say("В папке нет чатов.")
+            await self.bc_fail("В папке нет чатов.")
             return False
         msg = await self.bc_pick_message()
         if msg is None:
-            await self.bc_say("Пул сообщений пуст. Добавьте сообщения: /add")
+            await self.bc_fail("Пул сообщений пуст. Добавьте сообщения: /add")
             return False
         note = f" (не удалось получить: {missing})" if missing else ""
         await self.bc_say(f"В папке «{s['folder']}» найдено чатов: {len(chats)}{note}. Начинаю круг.")
-        ok, failed = 0, []
+        ok, failed, skipped = 0, [], 0
+        self.bc_removed.clear()
         for i, ent in enumerate(chats):
             name = utils.get_display_name(ent)
+            if utils.get_peer_id(ent) in self.bc_removed:
+                skipped += 1
+                continue
             try:
                 sent = await self.bc_send_one(ent, msg)
                 self.bc["tracked"].append({"chat": utils.get_peer_id(ent), "msg": sent.id, "title": name, "ts": time.time(),
@@ -1185,9 +1299,11 @@ class BroadcastMixin:
             if i < len(chats) - 1:
                 await asyncio.sleep(random.uniform(s["delay_min"], s["delay_max"]))
         report = f"Круг завершён: отправлено {ok} из {len(chats)}."
+        if skipped:
+            report += f"\nПропущено (убраны из папки): {skipped}."
         if failed:
             report += "\nНе удалось:\n" + "\n".join(failed)
-        await self.bc_notify(report)
+        await self.bc_notify("round_done", report)
         return True
 
     async def bc_loop(self):
@@ -1205,14 +1321,14 @@ class BroadcastMixin:
             await self.bc_say("Рассылка остановлена.")
             raise
         except Exception as e:
-            await self.bc_say(f"Ошибка рассылки: {type(e).__name__}: {e}")
+            await self.bc_fail(f"Ошибка рассылки: {type(e).__name__}: {e}")
 
     # ---- слежение за удалениями ----
     async def bc_report_deleted(self, t):
         if t in self.bc["tracked"]:
             self.bc["tracked"].remove(t)
             self.bc_save()
-            await self.bc_notify(f"⚠️ Сообщение удалено из чата «{t['title']}» (id {t['msg']})."
+            await self.bc_notify("deleted", f"⚠️ Сообщение удалено из чата «{t['title']}» (id {t['msg']})."
                                  + (f"\n{t['link']}" if t.get("link") else ""))
 
     async def bc_on_deleted(self, ev):
@@ -1572,32 +1688,41 @@ class GateMixin:
         from telethon.tl.functions.channels import JoinChannelRequest
         from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
         title = getattr(getattr(m, "chat", None), "title", None) or chat_id
-        done, failed = [], []
+        done, failed, dead = [], [], []
         self.log(f"Чат «{title}» просит подписаться: ссылок {len(links)}, выполняю")
         for kind, val, param in links[: int(self.cfg.get("gate_max_links", 8))]:
-            try:
-                if kind == "invite":
-                    info = await self.client(CheckChatInviteRequest(val))
-                    if getattr(info, "chat", None) is not None:
-                        continue  # уже участник
-                    await self.client(ImportChatInviteRequest(val))
-                    done.append("вступил по приглашению")
-                else:
-                    ent = await self.client.get_entity(val)
-                    if isinstance(ent, User):
-                        if ent.bot:
-                            await self.client.send_message(ent, ("/start " + param).strip())
-                            done.append(f"запустил бота @{val}")
+            for attempt in range(3):
+                try:
+                    if kind == "invite":
+                        info = await self.client(CheckChatInviteRequest(val))
+                        if getattr(info, "chat", None) is None:
+                            await self.client(ImportChatInviteRequest(val))
+                            done.append("вступил по приглашению")
                     else:
-                        await self.client(JoinChannelRequest(ent))
-                        done.append(f"подписался: {getattr(ent, 'title', val)}")
-            except UserAlreadyParticipantError:
-                pass
-            except FloodWaitError as e:
-                await asyncio.sleep(min(e.seconds, 60))
-                failed.append(f"{val}: лимит Telegram, подождите {e.seconds} сек")
-            except Exception as e:
-                failed.append(f"{val}: {type(e).__name__}")
+                        ent = await self.client.get_entity(val)
+                        if isinstance(ent, User):
+                            if ent.bot:
+                                await self.client.send_message(ent, ("/start " + param).strip())
+                                done.append(f"запустил бота @{val}")
+                        else:
+                            await self.client(JoinChannelRequest(ent))
+                            done.append(f"подписался: {getattr(ent, 'title', val)}")
+                except UserAlreadyParticipantError:
+                    pass
+                except FloodWaitError as e:  # временный лимит: ждём и пробуем снова, чат из папки не убираем
+                    if attempt < 2 and e.seconds <= 900:
+                        await asyncio.sleep(e.seconds + 2)
+                        continue
+                    failed.append(f"{val}: лимит Telegram, ждать {e.seconds} сек")
+                except Exception as e:
+                    name = type(e).__name__
+                    if name == "InviteRequestSentError":
+                        done.append("отправил заявку на вступление")
+                    else:
+                        failed.append(f"{val}: {name}")
+                        if name in GATE_FINAL:
+                            dead.append(val)
+                break
             await asyncio.sleep(random.uniform(3, 8))
         await asyncio.sleep(random.uniform(2, 5))
         clicked = None
@@ -1619,10 +1744,21 @@ class GateMixin:
                   + ("\nНе вышло: " + "; ".join(failed) if failed else ""))
         self.log(report.replace("\n", " | "))
         try:
-            adm = self.admin_main() or self.me_id
-            await self.say(adm, report)
+            if failed:
+                await self.bc_notify("gate_fail", report)
+            else:
+                await self.say(self.admin_main() or self.me_id, report)
         except Exception:
             pass
+        if dead:
+            try:
+                note = await self.bc_remove_from_folder(chat_id)
+                if note:
+                    self.log(note.replace("\n", " | "))
+                    await self.bc_notify("removed", note)
+            except Exception as e:
+                self.log(f"Не смог убрать чат из папки: {type(e).__name__}: {e}")
+                await self.bc_notify("errors", f"Не смог убрать чат «{title}» из папки: {type(e).__name__}")
 
 
 class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
@@ -2007,6 +2143,19 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
         return out, (skip and not out)
 
     async def ask_llm(self, chat, hint="", system=None, limit=None, tail=None):
+        try:
+            return await self._ask_llm(chat, hint, system, limit, tail)
+        except Exception as e:
+            text = f"⚠️ Ошибка DeepSeek: {friendly(e)}"
+            if time.time() - self.err_sent.get(text, 0) > 3600:  # одну и ту же ошибку — не чаще раза в час
+                self.err_sent[text] = time.time()
+                try:
+                    await self.bc_notify("errors", text)
+                except Exception:
+                    pass
+            raise
+
+    async def _ask_llm(self, chat, hint="", system=None, limit=None, tail=None):
         if chat in self.followup:
             self.followup.discard(chat)
             hint = ((hint + " ") if hint else "") + (
@@ -3439,6 +3588,13 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
             if cc and getattr(event, "is_group", False):
                 await self.on_group_message(event, cc)
             return
+        words = (event.raw_text or "").split()
+        if words and words[0].lower().split("@")[0] in ("/notify", "/уведомления"):
+            who = await event.get_sender()
+            if (event.sender_id in self.bc["settings"]["allowed"]
+                    or self.is_alert_user(event.sender_id, getattr(who, "username", None))):
+                await self.notify_cmd(event.chat_id, words[1:])
+                return
         if event.sender_id in self.bc["settings"]["allowed"]:
             await self.bc_allowed_message(event)  # допущен к рассылке: это команды, а не разговор
             return
