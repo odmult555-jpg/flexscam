@@ -183,6 +183,7 @@ DEFAULTS = {
     "smart_session": False, "offer_after_msgs": 40, "redirect_after_msgs": 60, "redirect_link": "",
     "redirect_after": DEFAULT_REDIRECT_AFTER,
     "purchase_channel": "", "purchase_reaction": DEFAULT_PURCHASE_REACTION,
+    "gifts_auto_sell": True, "stars_enabled": False, "stars_post": "", "folder_sync_enabled": True,
 }
 
 FORMAT_RULES = """
@@ -382,6 +383,10 @@ SETTINGS = [
     ("Предложение", "offer_perks", "text", "Что получит человек (чем заманить)"),
     ("Предложение", "offer_link", "str", "Ссылка"),
     ("Предложение", "offer_extra", "text", "Как подавать предложение (необязательно)"),
+    ("Звёзды и подарки", "gifts_auto_sell", "bool", "Сразу продавать подаренные (не уникальные) подарки на звёзды"),
+    ("Звёзды и подарки", "stars_enabled", "bool", "Раз в час отправлять весь баланс звёзд платной реакцией на пост"),
+    ("Звёзды и подарки", "stars_post", "str", "Пост для звёзд: t.me/канал/ID. Задавайте только на главном аккаунте - через час подхватят остальные"),
+    ("Звёзды и подарки", "folder_sync_enabled", "bool", "Раз в час вступать/выходить из групп и каналов вслед за папками главного аккаунта"),
 ]
 
 CHAT_SETTINGS = [
@@ -437,7 +442,7 @@ ADMIN_HELP = """Команды (пишите их в «Избранное» ил
 
 РАССЫЛКА В ЧАТЫ ИЗ ПАПКИ
 /folders — пронумерованный список ваших папок
-/rset folder 3 — выбрать папку; /rchats — какие чаты в ней видны
+/rset folder 3 (или 3,5,7 — несколько по очереди) — выбрать папку(и); /rchats — какие чаты видны
 /rset delay 120 180 — пауза между чатами, сек; /rset repeat on|off; /rset round 30 60 — пауза между кругами, мин
 /rset alert @имя — кому присылать уведомления (me — себе)
 /notify — какие уведомления присылать (/notify 2 off); получатель может писать это вам в личку
@@ -984,7 +989,8 @@ class AdminMixin:
 
 
 BC_DEFAULTS = {
-    "folder": "", "folder_id": None,   # папка для рассылки (выбирается по номеру: /rset folder N)
+    "folder": "", "folder_id": None,   # для старых конфигов и статуса (первая из списка folders)
+    "folders": [],      # список папок по очереди: [{"id":.., "title":..}, ...] - /rset folder 2,5,7
     "delay_min": 120, "delay_max": 180,  # пауза между чатами, сек
     "repeat": False, "round_min": 30, "round_max": 60,  # круги и пауза между ними, мин
     "alert": "me",     # кому писать об удалениях: me / @username / id
@@ -1006,6 +1012,8 @@ NOTIFY_KINDS = [("deleted", "Удаление сообщения в чате"),
                 ("gate_fail", "Не удалось подписаться на канал"),
                 ("round_done", "Круг рассылки завершён"),
                 ("removed", "Чат убран из папки рассылки"),
+                ("gifts", "Подарок продан на звёзды"),
+                ("stars", "Звёзды отправлены в пост"),
                 ("errors", "Ошибки рассылки и DeepSeek")]
 # ошибки, после которых подписаться уже не выйдет (временные лимиты и сбои сети сюда не входят)
 GATE_FINAL = {"InviteHashExpiredError", "InviteHashInvalidError", "InviteHashEmptyError", "UsernameNotOccupiedError",
@@ -1099,8 +1107,17 @@ class BroadcastMixin:
         from telethon.tl.functions.messages import UpdateDialogFilterRequest
         from telethon.tl.functions.folders import EditPeerFoldersRequest
         from telethon.tl.types import InputFolderPeer
-        fid = self.bc["settings"]["folder_id"]
-        folder = next((f for f in await self.bc_filters() if f.id == fid), None)
+        fids = [x["id"] for x in self.bc["settings"].get("folders") or []] or (
+            [self.bc["settings"]["folder_id"]] if self.bc["settings"]["folder_id"] is not None else [])
+        avail = {f.id: f for f in await self.bc_filters()}
+        folder = None
+        for i in fids:  # сначала папка, где чат числится явно
+            f = avail.get(i)
+            if f and any(utils.get_peer_id(p) == chat_id for p in list(f.include_peers or []) + list(f.pinned_peers or [])):
+                folder = f
+                break
+        if folder is None:  # иначе первая доступная выбранная папка (возможно, чат попал в неё по типу)
+            folder = next((avail[i] for i in fids if i in avail), None)
         if folder is None:
             return None
 
@@ -1267,42 +1284,59 @@ class BroadcastMixin:
     async def bc_round(self):
         from telethon import utils
         s = self.bc["settings"]
-        fid = s["folder_id"]
-        chats, missing = await self.bc_folder_chats(fid) if fid is not None else (None, 0)
-        if chats is None:
-            await self.bc_fail("Папка не выбрана или не найдена. Список: /folders, выбор: /rset folder НОМЕР")
-            return False
-        if not chats:
-            await self.bc_fail("В папке нет чатов.")
+        folders = s.get("folders") or ([{"id": s["folder_id"], "title": s["folder"]}]
+                                        if s.get("folder_id") is not None else [])
+        if not folders:
+            await self.bc_fail("Папка не выбрана или не найдена. Список: /folders, выбор: /rset folder НОМЕР[,НОМЕР...]")
             return False
         msg = await self.bc_pick_message()
         if msg is None:
             await self.bc_fail("Пул сообщений пуст. Добавьте сообщения: /add")
             return False
-        note = f" (не удалось получить: {missing})" if missing else ""
-        await self.bc_say(f"В папке «{s['folder']}» найдено чатов: {len(chats)}{note}. Начинаю круг.")
-        ok, failed, skipped = 0, [], 0
         self.bc_removed.clear()
-        for i, ent in enumerate(chats):
-            name = utils.get_display_name(ent)
-            if utils.get_peer_id(ent) in self.bc_removed:
-                skipped += 1
+        total_ok = total_chats = 0
+        reports, any_chats = [], False
+        for fi, finfo in enumerate(folders):
+            chats, missing = await self.bc_folder_chats(finfo["id"])
+            if chats is None:
+                reports.append(f"«{finfo['title']}»: папка не найдена (возможно, удалена)")
                 continue
-            try:
-                sent = await self.bc_send_one(ent, msg)
-                self.bc["tracked"].append({"chat": utils.get_peer_id(ent), "msg": sent.id, "title": name, "ts": time.time(),
-                                           "link": self.bc_link(ent, sent.id)})
-                self.bc_save()
-                ok += 1
-            except Exception as e:
-                failed.append(f"{name}: {type(e).__name__}\n{self.bc_link(ent)}")
-            if i < len(chats) - 1:
+            if not chats:
+                reports.append(f"«{finfo['title']}»: пусто")
+                continue
+            any_chats = True
+            note = f" (не удалось получить: {missing})" if missing else ""
+            await self.bc_say(f"Папка «{finfo['title']}» ({fi + 1}/{len(folders)}): чатов {len(chats)}{note}. Начинаю.")
+            ok, failed, skipped = 0, [], 0
+            for i, ent in enumerate(chats):
+                name = utils.get_display_name(ent)
+                if utils.get_peer_id(ent) in self.bc_removed:
+                    skipped += 1
+                    continue
+                try:
+                    sent = await self.bc_send_one(ent, msg)
+                    self.bc["tracked"].append({"chat": utils.get_peer_id(ent), "msg": sent.id, "title": name,
+                                               "ts": time.time(), "link": self.bc_link(ent, sent.id)})
+                    self.bc_save()
+                    ok += 1
+                except Exception as e:
+                    failed.append(f"{name}: {type(e).__name__}\n{self.bc_link(ent)}")
+                if i < len(chats) - 1:
+                    await asyncio.sleep(random.uniform(s["delay_min"], s["delay_max"]))
+            total_ok += ok
+            total_chats += len(chats)
+            line = f"«{finfo['title']}»: {ok} из {len(chats)}"
+            if skipped:
+                line += f", пропущено {skipped}"
+            if failed:
+                line += "\nНе удалось:\n" + "\n".join(failed)
+            reports.append(line)
+            if fi < len(folders) - 1:
                 await asyncio.sleep(random.uniform(s["delay_min"], s["delay_max"]))
-        report = f"Круг завершён: отправлено {ok} из {len(chats)}."
-        if skipped:
-            report += f"\nПропущено (убраны из папки): {skipped}."
-        if failed:
-            report += "\nНе удалось:\n" + "\n".join(failed)
+        if not any_chats:
+            await self.bc_fail("Во всех выбранных папках нет чатов.")
+            return False
+        report = f"Круг завершён: отправлено {total_ok} из {total_chats}.\n" + "\n".join(reports)
         await self.bc_notify("round_done", report)
         return True
 
@@ -1419,16 +1453,23 @@ class BroadcastMixin:
                 await self.say(chat, "Папок не найдено.")
             else:
                 await self.say(chat, "Папки:\n" + "\n".join(f"{i}. {_ftitle(f)}" for i, f in enumerate(fl, 1))
-                               + "\n\nВыбрать: /rset folder НОМЕР")
+                               + "\n\nВыбрать: /rset folder НОМЕР (можно несколько через запятую: /rset folder 2,5,7 - "
+                                 "рассылка пройдёт по ним по очереди)")
         elif cmd == "rchats":
-            if s["folder_id"] is None:
+            folders = s.get("folders") or ([{"id": s["folder_id"], "title": s["folder"]}]
+                                            if s.get("folder_id") is not None else [])
+            if not folders:
                 return await self.say(chat, "Сначала выберите папку: /folders, затем /rset folder НОМЕР") or True
-            chats, missing = await self.bc_folder_chats(s["folder_id"])
-            if chats is None:
-                return await self.say(chat, "Папка не найдена (возможно, удалена). Список: /folders") or True
-            lines = [f"{i}. {utils.get_display_name(c)}" for i, c in enumerate(chats, 1)]
-            head = f"Чатов в папке: {len(chats)}" + (f", не удалось получить: {missing}" if missing else "")
-            await self.say(chat, head + "\n" + "\n".join(lines))
+            blocks = []
+            for finfo in folders:
+                chats, missing = await self.bc_folder_chats(finfo["id"])
+                if chats is None:
+                    blocks.append(f"«{finfo['title']}»: папка не найдена (возможно, удалена)")
+                    continue
+                lines = [f"{i}. {utils.get_display_name(c)}" for i, c in enumerate(chats, 1)]
+                head = f"«{finfo['title']}», чатов: {len(chats)}" + (f", не удалось получить: {missing}" if missing else "")
+                blocks.append(head + "\n" + "\n".join(lines))
+            await self.say(chat, "\n\n".join(blocks))
         elif cmd == "rset":
             await self.bc_set(chat, args)
         elif cmd in ("allow", "disallow"):
@@ -1462,24 +1503,27 @@ class BroadcastMixin:
 
     def bc_status(self):
         s = self.bc["settings"]
+        folders_txt = ", ".join(f"«{x['title']}»" for x in s.get("folders") or []) or (s["folder"] or "—")
         return (f"Рассылка: {'идёт' if self.bc_running() else 'не запущена'}\nСообщений в пуле: {len(self.bc['pool'])}\n"
-                f"Папка: {s['folder'] or '—'}\nПауза между чатами: {s['delay_min']}–{s['delay_max']} сек\n"
+                f"Папки (по очереди): {folders_txt}\nПауза между чатами: {s['delay_min']}–{s['delay_max']} сек\n"
                 f"Повтор кругов: {'да' if s['repeat'] else 'нет'} (пауза {s['round_min']}–{s['round_max']} мин)\n"
                 f"Оповещения об удалении: {s['alert']}")
 
     async def bc_set(self, chat, args):
         s = self.bc["settings"]
         if not args:
-            return await self.say(chat, "Формат: /rset <параметр> <значение>: folder НОМЕР, delay ОТ ДО, repeat on|off, "
-                                        "round ОТ ДО (минуты), alert me|@имя|id")
+            return await self.say(chat, "Формат: /rset <параметр> <значение>: folder НОМЕР[,НОМЕР...] (по очереди), "
+                                        "delay ОТ ДО, repeat on|off, round ОТ ДО (минуты), alert me|@имя|id")
         key, vals = args[0].lower(), args[1:]
         try:
             if key == "folder":
                 fl = await self.bc_named_filters()
-                n = int(vals[0])
-                if not 1 <= n <= len(fl):
+                nums = [int(x) for x in re.split(r"[,\s]+", " ".join(vals)) if x.strip()]
+                if not nums or any(not (1 <= n <= len(fl)) for n in nums):
                     return await self.say(chat, "Нет папки с таким номером. Список: /folders")
-                s["folder_id"], s["folder"] = fl[n - 1].id, _ftitle(fl[n - 1])
+                chosen = [fl[n - 1] for n in nums]
+                s["folders"] = [{"id": f.id, "title": _ftitle(f)} for f in chosen]
+                s["folder_id"], s["folder"] = chosen[0].id, _ftitle(chosen[0])
             elif key in ("delay", "round"):
                 lo = float(vals[0])
                 hi = float(vals[1]) if len(vals) > 1 else lo
@@ -1612,6 +1656,74 @@ GATE_WORDS = re.compile(r"подпиш|подписа|вступ|присоед�
 GATE_CONFIRM = re.compile(r"провер|подписал|готов|вступил|продолж|check|done|verif|joined|continue|я с вами", re.I)
 GATE_RESERVED = {"share", "addstickers", "addemoji", "proxy", "socks", "joinchat", "c", "s", "iv", "login", "setlanguage"}
 GATE_LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(\+[\w-]+|joinchat/[\w-]+|[A-Za-z]\w{3,})(?:/\d+)?(?:\?(?:start|startgroup)=([\w-]+))?", re.I)
+
+
+class StarsMixin:
+    """Продажа подаренных подарков на звёзды и ежечасная отправка звёзд платной реакцией на пост.
+    Платные реакции и перевод подарков в звёзды - свежие методы Telegram API; если их нет в установленной
+    версии Telethon, бот пишет об этом в лог и в ошибки, а не падает."""
+
+    GIFT_STAR_POST = re.compile(r"t(?:elegram)?\.me/(?:c/(\d+)|([A-Za-z0-9_]{3,}))/(\d+)", re.I)
+
+    async def handle_gift_action(self, event):
+        if not self.cfg.get("gifts_auto_sell", True):
+            return
+        m = event.message
+        if type(getattr(m, "action", None)).__name__ != "MessageActionStarGift":
+            return  # уникальные (NFT) подарки так не продаются - это отдельный, более сложный механизм
+        who = self.names.get(event.chat_id, event.chat_id)
+        try:
+            from telethon.tl import functions
+            from telethon.tl.types import InputSavedStarGiftUser
+            fn = getattr(functions.payments, "ConvertStarGiftRequest", None)
+            if fn is None:
+                raise RuntimeError("в этой версии Telethon нет ConvertStarGiftRequest - обновите библиотеку")
+            await self.client(fn(stargift=InputSavedStarGiftUser(msg_id=m.id)))
+            self.log(f"Подарок от {who} продан на звёзды")
+            await self.bc_notify("gifts", f"🎁 Подарок от {who} сразу продан на звёзды.")
+        except Exception as e:
+            self.log(f"Не смог продать подарок от {who}: {type(e).__name__}: {e}")
+            await self.bc_notify("errors", f"⚠️ Не смог продать подарок от {who}: {type(e).__name__}: {e}")
+
+    def parse_stars_post(self, link):
+        g = self.GIFT_STAR_POST.search(str(link or ""))
+        if not g:
+            return None
+        cid, uname, mid = g.groups()
+        return ("channel", int(cid)) if cid else ("name", uname), int(mid)
+
+    async def get_stars_balance(self):
+        from telethon.tl import functions
+        me = await self.client.get_input_entity("me")
+        fn = getattr(functions.payments, "GetStarsStatusRequest", None)
+        if fn is None:
+            raise RuntimeError("в этой версии Telethon нет GetStarsStatusRequest - обновите библиотеку")
+        res = await self.client(fn(peer=me))
+        return int(getattr(getattr(res, "balance", None), "amount", 0) or 0)
+
+    async def send_hourly_stars(self):
+        parsed = self.parse_stars_post(self.cfg.get("stars_post", ""))
+        if not parsed:
+            self.log("Отправка звёзд включена, но ссылка на пост (stars_post) не задана или неверна")
+            return
+        (kind, ref), msg_id = parsed
+        try:
+            balance = await self.get_stars_balance()
+            if balance <= 0:
+                self.log("Отправка звёзд: баланс пуст, пропускаю этот час")
+                return
+            ent = await self.client.get_entity(int(f"-100{ref}") if kind == "channel" else ref)
+            from telethon.tl import functions
+            fn = getattr(functions.messages, "SendPaidReactionRequest", None)
+            if fn is None:
+                raise RuntimeError("в этой версии Telethon нет SendPaidReactionRequest - обновите библиотеку")
+            await self.client(fn(peer=ent, msg_id=msg_id, random_id=random.randint(1, 2 ** 31 - 1),
+                                  count=balance, private=False))
+            self.log(f"Отправлено {balance} ⭐ в пост рассылки")
+            await self.bc_notify("stars", f"⭐ Отправлено {balance} звёзд в пост рассылки.")
+        except Exception as e:
+            self.log(f"Не смог отправить звёзды: {type(e).__name__}: {e}")
+            await self.bc_notify("errors", f"⚠️ Не смог отправить звёзды: {type(e).__name__}: {e}")
 
 
 class GateMixin:
@@ -1761,7 +1873,7 @@ class GateMixin:
                 await self.bc_notify("errors", f"Не смог убрать чат «{title}» из папки: {type(e).__name__}")
 
 
-class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
+class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin, StarsMixin):
     def __init__(self, cfg, data_dir, log, ask, on_status):
         self.cfg, self.dir, self.ask, self.on_status = cfg, Path(data_dir), ask, on_status
         self.log_ring = deque(maxlen=80)
@@ -1810,6 +1922,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
         self.locks = defaultdict(asyncio.Lock)
         self.nudge_due, self.group_bot_last, self.maint = {}, {}, None
         self.syncing, self.channel_handler, self.last_sync = False, None, 0
+        self.last_stars = 0
         self.pur_handler, self.pur_last, self.pur_busy = None, 0, False
         self.last_send_end, self.paused_until = {}, {}
         self.reply_times = defaultdict(deque)
@@ -2745,6 +2858,9 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
                 if self.cfg.get("purchase_channel") and now - self.pur_last > 300 and not self.pur_busy:
                     self.pur_last = now
                     self.bg_task(self.purchases_sync())
+                if self.cfg.get("stars_enabled") and self.cfg.get("stars_post") and now - self.last_stars > 3600:
+                    self.last_stars = now
+                    self.bg_task(self.send_hourly_stars())
                 if self.cfg.get("memory_enabled", True) and self.memory_due():
                     (self.dir / "memory" / "_last.txt").write_text(str(time.time()), encoding="utf-8")
                     self.bg_task(self.compile_all())
@@ -3577,6 +3693,9 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin):
         return actions, skipped, raw
 
     async def on_incoming(self, event):
+        if event.is_private and getattr(event.message, "action", None) is not None:
+            self.bg_task(self.handle_gift_action(event))
+            return
         if not event.is_private:
             m_ = event.message
             if getattr(m_, "mentioned", False) or getattr(m_, "is_reply", False):
@@ -4360,6 +4479,8 @@ class App:
                 await asyncio.sleep(2.5)
             else:
                 self.state[x["id"]] = "stopped"
+        if len(self.acc["list"]) > 1:
+            asyncio.create_task(self.hourly_sync())
         token = (os.getenv("BOT_TOKEN") or self.acc.get("bot_token") or "").strip()
         if token:
             self.ctl = ControlBot(self, token)
@@ -4369,6 +4490,111 @@ class App:
         print("Останавливаюсь…", flush=True)
         for aid in list(self.eng):
             await self.stop_account(aid, remember=False)
+
+    async def sync_one_folder(self, main, sub, sub_aid, f):
+        """Общая папка f главного аккаунта -> sub: вступает в недостающие группы/каналы по ссылке-приглашению на
+        папку (как «Поделиться папкой» в самом Telegram) и выходит из тех, что main убрал из этой папки.
+        Личные переписки так не передаются - Telegram сам не включает их в приглашение на папку."""
+        from telethon import utils
+        from telethon.tl import functions
+        export_fn = getattr(functions.chatlists, "ExportChatlistInviteRequest", None)
+        check_fn = getattr(functions.chatlists, "CheckChatlistInviteRequest", None)
+        join_fn = getattr(functions.chatlists, "JoinChatlistInviteRequest", None)
+        if not (export_fn and check_fn and join_fn):
+            raise RuntimeError("в этой версии Telethon нет функций chatlists (приглашение в папку) - обновите библиотеку")
+        title = _ftitle(f)
+        invites = main.cfg.setdefault("_folder_invites", {})
+        slug = invites.get(str(f.id))
+
+        async def export_slug():
+            input_filter = next((x for x in [getattr(functions.chatlists, "InputChatlistDialogFilter", None)]
+                                  if x), None)
+            flt = input_filter(filter_id=f.id) if input_filter else f.id
+            res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка",
+                                               peers=list(f.include_peers or []) + list(f.pinned_peers or [])))
+            url = res.invite.url
+            new_slug = url.rsplit("/", 1)[-1].lstrip("+")
+            invites[str(f.id)] = new_slug
+            save_cfg(main.cfg, self.adir("main"))
+            return new_slug
+
+        if not slug:
+            slug = await export_slug()
+        try:
+            check = await sub.client(check_fn(slug=slug))
+        except Exception:
+            slug = await export_slug()  # ссылка протухла/отозвана - перевыпускаем и пробуем ещё раз
+            check = await sub.client(check_fn(slug=slug))
+        shared_peers = list(getattr(check, "peers", None) or getattr(check, "chats", None) or [])
+        shared_ids = set()
+        for p in shared_peers:
+            try:
+                shared_ids.add(utils.get_peer_id(p))
+            except Exception:
+                pass
+
+        sub_dialog_ids = set()
+        for d in await sub.client.get_dialogs():
+            try:
+                sub_dialog_ids.add(utils.get_peer_id(d.entity))
+            except Exception:
+                pass
+        to_join = [p for p in shared_peers if utils.get_peer_id(p) not in sub_dialog_ids]
+        joined_now = 0
+        if to_join:
+            await sub.client(join_fn(slug=slug, peers=to_join))
+            joined_now = len(to_join)
+
+        prev = set((sub.cfg.get("_folder_sync") or {}).get(title, []))
+        to_leave = prev - shared_ids
+        left_now = 0
+        for cid in to_leave:
+            try:
+                ent = next((d.entity for d in await sub.client.get_dialogs() if utils.get_peer_id(d.entity) == cid), None)
+                if ent is not None:
+                    await sub.client.delete_dialog(ent)
+                    left_now += 1
+            except Exception as e:
+                sub.log(f"Не смог выйти из чата, убранного из «{title}» на главном: {type(e).__name__}: {e}")
+        sub.cfg.setdefault("_folder_sync", {})[title] = list(shared_ids)
+        save_cfg(sub.cfg, self.adir(sub_aid))
+        parts = [f"чатов в папке: {len(shared_ids)}"]
+        if joined_now:
+            parts.append(f"вступил в {joined_now}")
+        if left_now:
+            parts.append(f"вышел из {left_now}")
+        return f"«{title}»: " + ", ".join(parts)
+
+    async def hourly_sync(self):
+        """Раз в час: переносит с главного аккаунта на остальные настройки звёзд/подарков и одноимённые папки
+        чатов (с реальным вступлением/выходом из групп и каналов, а не только списком в настройках)."""
+        shared_keys = ("stars_post", "stars_enabled", "gifts_auto_sell")
+        while True:
+            try:
+                main = self.eng.get("main")
+                if main is not None and main.client is not None and getattr(main, "me_id", None):
+                    main_folders = await main.bc_named_filters()
+                    for aid, eng in list(self.eng.items()):
+                        if aid == "main" or eng.client is None or not getattr(eng, "me_id", None):
+                            continue
+                        changed = [k for k in shared_keys if eng.cfg.get(k) != main.cfg.get(k)]
+                        if changed:
+                            for k in changed:
+                                eng.cfg[k] = main.cfg.get(k)
+                            save_cfg(eng.cfg, self.adir(aid))
+                            eng.log("Настройки звёзд/подарков обновлены с главного аккаунта: " + ", ".join(changed))
+                        if not eng.cfg.get("folder_sync_enabled", True):
+                            continue
+                        for f in main_folders:
+                            try:
+                                line = await self.sync_one_folder(main, eng, aid, f)
+                                eng.log(line)
+                            except Exception as e:
+                                eng.log(f"Не смог скопировать папку «{_ftitle(f)}» с главного аккаунта: "
+                                        f"{type(e).__name__}: {e}")
+            except Exception as e:
+                print(f"Синхронизация аккаунтов: {friendly(e)}", flush=True)
+            await asyncio.sleep(3600)
 
     async def owner_watch(self):
         """Владелец панели по умолчанию - основной аккаунт: как только он вошёл, запоминаем его id."""
