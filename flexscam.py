@@ -1733,8 +1733,19 @@ class StarsMixin:
                 raise RuntimeError("в этой версии Telethon нет SendPaidReactionRequest - обновите библиотеку")
             from telethon import helpers
             peer = await self.client.get_input_entity(ent)
-            await self.client(fn(peer=peer, msg_id=msg_id, random_id=helpers.generate_random_long(),
-                                  count=balance, private=False))
+            for attempt in range(3):
+                try:
+                    await self.client(fn(peer=peer, msg_id=msg_id, random_id=helpers.generate_random_long(),
+                                          count=balance, private=False))
+                    break
+                except Exception as e:
+                    # случается, если сессия "протухла" и уже выставленный random_id не принят с первого раза -
+                    # делаем ещё пару попыток со свежим random_id, прежде чем сдаться
+                    if type(e).__name__ == "RandomIdExpiredError" or "RANDOM_ID_EXPIRED" in str(e):
+                        if attempt == 2:
+                            raise
+                        continue
+                    raise
             self.log(f"Отправлено {balance} ⭐ в пост рассылки")
             await self.bc_notify("stars", f"⭐ Отправлено {balance} звёзд в пост рассылки.")
         except Exception as e:
@@ -4530,6 +4541,7 @@ class App:
                                 "«Исключённые чаты»), оставив только «Выбранные чаты»")
         invites = main.cfg.setdefault("_folder_invites", {})
         slug = invites.get(str(f.id))
+        skipped_note = ""
 
         async def export_slug():
             from telethon.tl import types as tl_types
@@ -4537,9 +4549,27 @@ class App:
             if input_filter is None:
                 raise RuntimeError("в этой версии Telethon нет InputChatlistDialogFilter - обновите библиотеку")
             flt = input_filter(filter_id=f.id)
+            all_peers = list(f.include_peers or []) + list(f.pinned_peers or [])
+            # проверяем заранее, к каким чатам из папки главный аккаунт реально имеет доступ - если какой-то
+            # чат недоступен (кикнули/забанили/вышел), Telegram целиком откажет в ссылке на всю папку, поэтому
+            # такие чаты просто не включаем в приглашение, а остальные всё равно расшариваем
+            ok_peers, bad = [], []
+            for p in all_peers:
+                try:
+                    await main.client.get_input_entity(p)
+                    ok_peers.append(p)
+                except Exception as e:
+                    nm = None
+                    try:
+                        nm = utils.get_display_name(await main.client.get_entity(p))
+                    except Exception:
+                        pass
+                    bad.append(nm or f"id {utils.get_peer_id(p)}")
+            if not ok_peers:
+                raise RuntimeError("ни один чат из этой папки не доступен главному аккаунту (похоже, его убрали "
+                                    "из всех этих чатов) - поделиться нечем")
             try:
-                res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка",
-                                                   peers=list(f.include_peers or []) + list(f.pinned_peers or [])))
+                res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка", peers=ok_peers))
             except Exception as e:
                 if type(e).__name__ == "FilterNotSupportedError":
                     raise RuntimeError("Telegram не даёт поделиться этой папкой (возможно, в ней есть архивные/"
@@ -4550,6 +4580,11 @@ class App:
             new_slug = url.rsplit("/", 1)[-1].lstrip("+")
             invites[str(f.id)] = new_slug
             save_cfg(main.cfg, self.adir("main"))
+            nonlocal skipped_note
+            if bad:
+                skipped_note = f" (пропущено {len(bad)}, нет доступа главному аккаунту: {', '.join(bad)})"
+                main.log(f"Папка «{title}»: при создании ссылки пропущено {len(bad)} недоступных "
+                         f"главному аккаунту чатов: {', '.join(bad)}")
             return new_slug
 
         if not slug:
@@ -4597,7 +4632,7 @@ class App:
             parts.append(f"вступил в {joined_now}")
         if left_now:
             parts.append(f"вышел из {left_now}")
-        return f"«{title}»: " + ", ".join(parts)
+        return f"«{title}»: " + ", ".join(parts) + skipped_note
 
     async def hourly_sync(self):
         """Раз в час: переносит с главного аккаунта на остальные настройки звёзд/подарков и одноимённые папки
