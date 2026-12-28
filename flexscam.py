@@ -1712,13 +1712,28 @@ class StarsMixin:
             if balance <= 0:
                 self.log("Отправка звёзд: баланс пуст, пропускаю этот час")
                 return
-            ent = await self.client.get_entity(int(f"-100{ref}") if kind == "channel" else ref)
+            if kind == "channel":
+                from telethon import utils
+                cid = -1000000000000 - ref  # так Telethon превращает channel_id в общий peer id
+                ent = next((d.entity for d in await self.client.get_dialogs()
+                            if utils.get_peer_id(d.entity) == cid), None)
+                if ent is None:  # не в списке диалогов (не прокручено/не было сообщений) - пробуем напрямую
+                    try:
+                        ent = await self.client.get_entity(int(f"-100{ref}"))
+                    except ValueError as e:
+                        raise RuntimeError("не вижу этот канал с этого аккаунта, хотя ссылка на него приватная "
+                                            "(t.me/c/ID) - откройте канал в Telegram на этом аккаунте один раз, "
+                                            "чтобы он попал в список чатов, либо укажите в stars_post публичную "
+                                            "ссылку вида t.me/имя_канала/ID") from e
+            else:
+                ent = await self.client.get_entity(ref)
             from telethon.tl import functions
             fn = getattr(functions.messages, "SendPaidReactionRequest", None)
             if fn is None:
                 raise RuntimeError("в этой версии Telethon нет SendPaidReactionRequest - обновите библиотеку")
             from telethon import helpers
-            await self.client(fn(peer=ent, msg_id=msg_id, random_id=helpers.generate_random_long(),
+            peer = await self.client.get_input_entity(ent)
+            await self.client(fn(peer=peer, msg_id=msg_id, random_id=helpers.generate_random_long(),
                                   count=balance, private=False))
             self.log(f"Отправлено {balance} ⭐ в пост рассылки")
             await self.bc_notify("stars", f"⭐ Отправлено {balance} звёзд в пост рассылки.")
@@ -4509,7 +4524,7 @@ class App:
         if by_category or not (list(f.include_peers or []) + list(f.pinned_peers or [])):
             raise RuntimeError("папка собрана по категориям (группы/каналы/контакты и т.п.), а не списком чатов - "
                                 "Telegram не даёт поделиться такой папкой; добавьте в неё чаты явно, по одному")
-        if f.exclude_peers:
+        if getattr(f, "exclude_peers", None):
             raise RuntimeError(f"в папке есть исключённые чаты ({len(f.exclude_peers)}) - Telegram не даёт "
                                 "поделиться папкой с исключениями; уберите их в настройках папки (раздел "
                                 "«Исключённые чаты»), оставив только «Выбранные чаты»")
