@@ -4504,6 +4504,15 @@ class App:
         if not (export_fn and check_fn and join_fn):
             raise RuntimeError("в этой версии Telethon нет функций chatlists (приглашение в папку) - обновите библиотеку")
         title = _ftitle(f)
+        by_category = any(getattr(f, k, False) for k in
+                           ("groups", "broadcasts", "bots", "contacts", "non_contacts"))
+        if by_category or not (list(f.include_peers or []) + list(f.pinned_peers or [])):
+            raise RuntimeError("папка собрана по категориям (группы/каналы/контакты и т.п.), а не списком чатов - "
+                                "Telegram не даёт поделиться такой папкой; добавьте в неё чаты явно, по одному")
+        if f.exclude_peers:
+            raise RuntimeError(f"в папке есть исключённые чаты ({len(f.exclude_peers)}) - Telegram не даёт "
+                                "поделиться папкой с исключениями; уберите их в настройках папки (раздел "
+                                "«Исключённые чаты»), оставив только «Выбранные чаты»")
         invites = main.cfg.setdefault("_folder_invites", {})
         slug = invites.get(str(f.id))
 
@@ -4513,8 +4522,15 @@ class App:
             if input_filter is None:
                 raise RuntimeError("в этой версии Telethon нет InputChatlistDialogFilter - обновите библиотеку")
             flt = input_filter(filter_id=f.id)
-            res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка",
-                                               peers=list(f.include_peers or []) + list(f.pinned_peers or [])))
+            try:
+                res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка",
+                                                   peers=list(f.include_peers or []) + list(f.pinned_peers or [])))
+            except Exception as e:
+                if type(e).__name__ == "FilterNotSupportedError":
+                    raise RuntimeError("Telegram не даёт поделиться этой папкой (возможно, в ней есть архивные/"
+                                        "прочитанные/приглушённые исключения или чат-бот) - уберите такие условия "
+                                        "в настройках папки") from e
+                raise
             url = res.invite.url
             new_slug = url.rsplit("/", 1)[-1].lstrip("+")
             invites[str(f.id)] = new_slug
