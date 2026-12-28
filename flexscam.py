@@ -1717,7 +1717,8 @@ class StarsMixin:
             fn = getattr(functions.messages, "SendPaidReactionRequest", None)
             if fn is None:
                 raise RuntimeError("в этой версии Telethon нет SendPaidReactionRequest - обновите библиотеку")
-            await self.client(fn(peer=ent, msg_id=msg_id, random_id=random.randint(1, 2 ** 31 - 1),
+            from telethon import helpers
+            await self.client(fn(peer=ent, msg_id=msg_id, random_id=helpers.generate_random_long(),
                                   count=balance, private=False))
             self.log(f"Отправлено {balance} ⭐ в пост рассылки")
             await self.bc_notify("stars", f"⭐ Отправлено {balance} звёзд в пост рассылки.")
@@ -4507,9 +4508,11 @@ class App:
         slug = invites.get(str(f.id))
 
         async def export_slug():
-            input_filter = next((x for x in [getattr(functions.chatlists, "InputChatlistDialogFilter", None)]
-                                  if x), None)
-            flt = input_filter(filter_id=f.id) if input_filter else f.id
+            from telethon.tl import types as tl_types
+            input_filter = getattr(tl_types, "InputChatlistDialogFilter", None)
+            if input_filter is None:
+                raise RuntimeError("в этой версии Telethon нет InputChatlistDialogFilter - обновите библиотеку")
+            flt = input_filter(filter_id=f.id)
             res = await main.client(export_fn(chatlist=flt, title=title[:32] or "Папка",
                                                peers=list(f.include_peers or []) + list(f.pinned_peers or [])))
             url = res.invite.url
