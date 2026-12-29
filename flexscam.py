@@ -1731,16 +1731,18 @@ class StarsMixin:
             fn = getattr(functions.messages, "SendPaidReactionRequest", None)
             if fn is None:
                 raise RuntimeError("в этой версии Telethon нет SendPaidReactionRequest - обновите библиотеку")
-            from telethon import helpers
             peer = await self.client.get_input_entity(ent)
+            # Для messages.sendPaidReaction Telegram требует особый формат random_id: старшие 32 бита должны
+            # быть равны текущему unix-времени (иначе сервер отвечает RANDOM_ID_EXPIRED). Обычный случайный
+            # helpers.generate_random_long() этому не соответствует и поэтому гарантированно не подходил -
+            # вот почему повторные попытки со "свежим" случайным random_id раньше не помогали ни разу.
+            import time, random as _random
             for attempt in range(3):
+                rid = (int(time.time()) << 32) | _random.getrandbits(32)
                 try:
-                    await self.client(fn(peer=peer, msg_id=msg_id, random_id=helpers.generate_random_long(),
-                                          count=balance, private=False))
+                    await self.client(fn(peer=peer, msg_id=msg_id, random_id=rid, count=balance, private=False))
                     break
                 except Exception as e:
-                    # случается, если сессия "протухла" и уже выставленный random_id не принят с первого раза -
-                    # делаем ещё пару попыток со свежим random_id, прежде чем сдаться
                     if type(e).__name__ == "RandomIdExpiredError" or "RANDOM_ID_EXPIRED" in str(e):
                         if attempt == 2:
                             raise
@@ -4540,7 +4542,10 @@ class App:
                                 "поделиться папкой с исключениями; уберите их в настройках папки (раздел "
                                 "«Исключённые чаты»), оставив только «Выбранные чаты»")
         invites = main.cfg.setdefault("_folder_invites", {})
-        slug = invites.get(str(f.id))
+        # кэш ссылки храним по названию папки, а не по f.id: после первого экспорта Telegram иногда отдаёт
+        # папку в другом представлении (DialogFilterChatlist) и может вернуть её с другим id при следующей
+        # проверке через час - из-за этого код не находил сохранённую ссылку и создавал вторую, дублируя папку
+        slug = invites.get(title)
         skipped_note = ""
 
         async def export_slug():
@@ -4580,7 +4585,7 @@ class App:
                 raise
             url = res.invite.url
             new_slug = url.rsplit("/", 1)[-1].lstrip("+")
-            invites[str(f.id)] = new_slug
+            invites[title] = new_slug
             save_cfg(main.cfg, self.adir("main"))
             nonlocal skipped_note
             if bad:
@@ -4596,21 +4601,32 @@ class App:
         except Exception:
             slug = await export_slug()  # ссылка протухла/отозвана - перевыпускаем и пробуем ещё раз
             check = await sub.client(check_fn(slug=slug))
-        shared_peers = list(getattr(check, "peers", None) or getattr(check, "chats", None) or [])
+        # Telegram возвращает два разных типа ответа: если аккаунт ещё ни разу не вступал по этой ссылке -
+        # ChatlistInvite с полем "peers" (весь список целиком); если уже вступал хотя бы в один чат из неё -
+        # ChatlistInviteAlready, где вместо "peers" два отдельных списка: "missing_peers" (ещё не вступил) и
+        # "already_peers" (уже состоит). Раньше код смотрел только на "peers"/"chats" и для второго типа видел
+        # только недостающие чаты, из-за чего папка "копировалась не полностью", а уже полученные чаты на
+        # следующих часах ошибочно считались убранными из папки и бот из них выходил.
+        if type(check).__name__ == "ChatlistInviteAlready":
+            missing_peers = list(getattr(check, "missing_peers", None) or [])
+            already_peers = list(getattr(check, "already_peers", None) or [])
+            shared_peers = missing_peers + already_peers
+            to_join = missing_peers
+        else:
+            shared_peers = list(getattr(check, "peers", None) or getattr(check, "chats", None) or [])
+            sub_dialog_ids = set()
+            for d in await sub.client.get_dialogs():
+                try:
+                    sub_dialog_ids.add(utils.get_peer_id(d.entity))
+                except Exception:
+                    pass
+            to_join = [p for p in shared_peers if utils.get_peer_id(p) not in sub_dialog_ids]
         shared_ids = set()
         for p in shared_peers:
             try:
                 shared_ids.add(utils.get_peer_id(p))
             except Exception:
                 pass
-
-        sub_dialog_ids = set()
-        for d in await sub.client.get_dialogs():
-            try:
-                sub_dialog_ids.add(utils.get_peer_id(d.entity))
-            except Exception:
-                pass
-        to_join = [p for p in shared_peers if utils.get_peer_id(p) not in sub_dialog_ids]
         joined_now = 0
         if to_join:
             await sub.client(join_fn(slug=slug, peers=to_join))
