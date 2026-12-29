@@ -184,6 +184,7 @@ DEFAULTS = {
     "redirect_after": DEFAULT_REDIRECT_AFTER,
     "purchase_channel": "", "purchase_reaction": DEFAULT_PURCHASE_REACTION,
     "gifts_auto_sell": True, "stars_enabled": False, "stars_post": "", "folder_sync_enabled": True,
+    "report_chat": "", "report_channel": "", "report_private_channel": "",
 }
 
 FORMAT_RULES = """
@@ -387,6 +388,9 @@ SETTINGS = [
     ("Звёзды и подарки", "stars_enabled", "bool", "Раз в час отправлять весь баланс звёзд платной реакцией на пост"),
     ("Звёзды и подарки", "stars_post", "str", "Пост для звёзд: t.me/канал/ID. Задавайте только на главном аккаунте - через час подхватят остальные"),
     ("Звёзды и подарки", "folder_sync_enabled", "bool", "Раз в час вступать/выходить из групп и каналов вслед за папками главного аккаунта"),
+    ("Отчёты", "report_chat", "str", "Куда в 22:00 присылать отчёт о звёздах за сутки (пусто - Избранное); @имя/id чата, у каждого аккаунта свой"),
+    ("Отчёты", "report_channel", "str", "Свой публичный канал с платными постами (t.me/канал) - его доход от платных реакций тоже попадёт в отчёт"),
+    ("Отчёты", "report_private_channel", "str", "Свой приватный платный канал (ссылка на канал) - доход от платного входа тоже попадёт в отчёт"),
 ]
 
 CHAT_SETTINGS = [
@@ -449,6 +453,7 @@ ADMIN_HELP = """Команды (пишите их в «Избранное» ил
 /add — режим добавления: всё присланное попадёт в пул, в конце /done
 /list — пул, /del N — убрать №N, /clear — очистить
 /rstart — запустить, /rstop — остановить, /rstatus — состояние
+/rallstart — запустить рассылку сразу на всех аккаунтах (можно написать с любого)
 /allow ID, /disallow ID, /allowed — кто ещё может управлять рассылкой (в личке)
 
 ЧАТЫ (группы)
@@ -998,9 +1003,9 @@ BC_DEFAULTS = {
 }
 BC_TRACK_HOURS = 48    # сколько часов следим за удалением отправленных сообщений
 BC_CHECK_EVERY = 90    # как часто проверять удаления, сек
-BC_OWNER_ONLY = {"rset", "allow", "disallow", "allowed"}
+BC_OWNER_ONLY = {"rset", "allow", "disallow", "allowed", "rallstart"}
 BC_COMMANDS = {"add", "done", "list", "del", "clear", "folders", "rchats", "rset", "allow", "disallow",
-               "allowed", "rstatus", "rstart", "rstop"}
+               "allowed", "rstatus", "rstart", "rstop", "rallstart"}
 
 
 def _ftitle(f):
@@ -1499,6 +1504,30 @@ class BroadcastMixin:
                 self.bc_task.cancel()
             else:
                 await self.say(chat, "Рассылка не запущена.")
+        elif cmd == "rallstart":
+            app = getattr(self, "app", None)
+            if app is None:
+                await self.say(chat, "Не вижу остальные аккаунты - команда работает только пока запущен "
+                                      "менеджер нескольких аккаунтов.")
+            else:
+                started, already, skipped = [], [], []
+                for aid, eng in list(app.eng.items()):
+                    name = app.name(aid)
+                    if eng is None or not getattr(eng, "me_id", None):
+                        skipped.append(name)
+                    elif eng.bc_running():
+                        already.append(name)
+                    else:
+                        eng.bc_task = asyncio.create_task(eng.bc_loop())
+                        started.append(name)
+                parts = ["Рассылка на всех аккаунтах:"]
+                if started:
+                    parts.append("запущена - " + ", ".join(started))
+                if already:
+                    parts.append("уже шла - " + ", ".join(already))
+                if skipped:
+                    parts.append("пропущены (не в сети) - " + ", ".join(skipped))
+                await self.say(chat, "\n".join(parts))
         return True
 
     def bc_status(self):
@@ -1664,6 +1693,7 @@ class StarsMixin:
     версии Telethon, бот пишет об этом в лог и в ошибки, а не падает."""
 
     GIFT_STAR_POST = re.compile(r"t(?:elegram)?\.me/(?:c/(\d+)|([A-Za-z0-9_]{3,}))/(\d+)", re.I)
+    CHANNEL_REF = re.compile(r"t(?:elegram)?\.me/(?:c/(\d+)|([A-Za-z0-9_]{3,}))|^@([A-Za-z0-9_]{3,})$", re.I)
 
     async def handle_gift_action(self, event):
         if not self.cfg.get("gifts_auto_sell", True):
@@ -1692,6 +1722,37 @@ class StarsMixin:
         cid, uname, mid = g.groups()
         return ("channel", int(cid)) if cid else ("name", uname), int(mid)
 
+    def parse_channel_ref(self, link):
+        """Ссылка на сам канал (без привязки к посту): t.me/канал, t.me/c/ID, t.me/канал/123 или @канал."""
+        link = str(link or "").strip()
+        if not link:
+            return None
+        g = self.CHANNEL_REF.search(link)
+        if not g:
+            return None
+        cid, uname, uname2 = g.groups()
+        if cid:
+            return ("channel", int(cid))
+        return ("name", uname or uname2)
+
+    async def resolve_channel_ref(self, kind, ref):
+        """Превращает (kind, ref) из parse_stars_post/parse_channel_ref в реальную сущность Telegram."""
+        if kind == "channel":
+            from telethon import utils
+            cid = -1000000000000 - ref  # так Telethon превращает channel_id в общий peer id
+            ent = next((d.entity for d in await self.client.get_dialogs()
+                        if utils.get_peer_id(d.entity) == cid), None)
+            if ent is None:  # не в списке диалогов (не прокручено/не было сообщений) - пробуем напрямую
+                try:
+                    ent = await self.client.get_entity(int(f"-100{ref}"))
+                except ValueError as e:
+                    raise RuntimeError("не вижу этот канал с этого аккаунта, хотя ссылка на него приватная "
+                                        "(t.me/c/ID) - откройте канал в Telegram на этом аккаунте один раз, "
+                                        "чтобы он попал в список чатов, либо укажите публичную ссылку "
+                                        "вида t.me/имя_канала") from e
+            return ent
+        return await self.client.get_entity(ref)
+
     async def get_stars_balance(self):
         from telethon.tl import functions
         me = await self.client.get_input_entity("me")
@@ -1712,21 +1773,7 @@ class StarsMixin:
             if balance <= 0:
                 self.log("Отправка звёзд: баланс пуст, пропускаю этот час")
                 return
-            if kind == "channel":
-                from telethon import utils
-                cid = -1000000000000 - ref  # так Telethon превращает channel_id в общий peer id
-                ent = next((d.entity for d in await self.client.get_dialogs()
-                            if utils.get_peer_id(d.entity) == cid), None)
-                if ent is None:  # не в списке диалогов (не прокручено/не было сообщений) - пробуем напрямую
-                    try:
-                        ent = await self.client.get_entity(int(f"-100{ref}"))
-                    except ValueError as e:
-                        raise RuntimeError("не вижу этот канал с этого аккаунта, хотя ссылка на него приватная "
-                                            "(t.me/c/ID) - откройте канал в Telegram на этом аккаунте один раз, "
-                                            "чтобы он попал в список чатов, либо укажите в stars_post публичную "
-                                            "ссылку вида t.me/имя_канала/ID") from e
-            else:
-                ent = await self.client.get_entity(ref)
+            ent = await self.resolve_channel_ref(kind, ref)
             from telethon.tl import functions
             fn = getattr(functions.messages, "SendPaidReactionRequest", None)
             if fn is None:
@@ -1753,6 +1800,85 @@ class StarsMixin:
         except Exception as e:
             self.log(f"Не смог отправить звёзды: {type(e).__name__}: {e}")
             await self.bc_notify("errors", f"⚠️ Не смог отправить звёзды: {type(e).__name__}: {e}")
+
+    async def stars_earned_since(self, ref, since_ts):
+        """Сумма входящих звёздных транзакций с момента since_ts (unix-время). ref: пусто/None - свой аккаунт,
+        иначе ссылка на канал (t.me/канал, @канал, t.me/c/ID, t.me/канал/ID - id поста просто игнорируется)."""
+        from telethon.tl import functions
+        fn = getattr(functions.payments, "GetStarsTransactionsRequest", None)
+        if fn is None:
+            raise RuntimeError("в этой версии Telethon нет GetStarsTransactionsRequest - обновите библиотеку")
+        if ref:
+            parsed = self.parse_channel_ref(ref)
+            if not parsed:
+                raise RuntimeError(f"не разобрал ссылку на канал: {ref!r}")
+            ent = await self.resolve_channel_ref(*parsed)
+            peer = await self.client.get_input_entity(ent)
+        else:
+            peer = await self.client.get_input_entity("me")
+        total, offset = 0, ""
+        for _ in range(50):  # защита от бесконечной пагинации
+            res = await self.client(fn(peer=peer, offset=offset, limit=100))
+            hist = list(getattr(res, "history", None) or [])
+            if not hist:
+                break
+            reached_end = False
+            for t in hist:
+                ts = getattr(t, "date", None)
+                ts = ts.timestamp() if hasattr(ts, "timestamp") else float(ts or 0)
+                if ts < since_ts:
+                    reached_end = True
+                    break
+                amt = getattr(t, "amount", None)
+                amt = int(getattr(amt, "amount", amt) or 0)
+                if amt > 0:  # интересуют только входящие (положительные) транзакции
+                    total += amt
+            if reached_end:
+                break
+            offset = getattr(res, "next_offset", "") or ""
+            if not offset:
+                break
+        return total
+
+    async def send_daily_report(self):
+        since = time.time() - 86400
+        lines = []
+        try:
+            own = await self.stars_earned_since(None, since)
+            lines.append(f"На аккаунте: {own} ⭐")
+        except Exception as e:
+            lines.append(f"На аккаунте: не удалось посчитать ({type(e).__name__}: {e})")
+        if self.cfg.get("report_channel"):
+            try:
+                v = await self.stars_earned_since(self.cfg["report_channel"], since)
+                lines.append(f"Канал (платные посты): {v} ⭐")
+            except Exception as e:
+                lines.append(f"Канал (платные посты): не удалось посчитать ({type(e).__name__}: {e})")
+        if self.cfg.get("report_private_channel"):
+            try:
+                v = await self.stars_earned_since(self.cfg["report_private_channel"], since)
+                lines.append(f"Приватный канал (платный вход): {v} ⭐")
+            except Exception as e:
+                lines.append(f"Приватный канал (платный вход): не удалось посчитать ({type(e).__name__}: {e})")
+        text = "📊 Отчёт по звёздам за сутки\n" + "\n".join(lines)
+        target = self.cfg.get("report_chat") or "me"
+        try:
+            await self.client.send_message(target, text)
+        except Exception as e:
+            self.log(f"Не смог отправить отчёт о звёздах: {type(e).__name__}: {e}")
+            await self.bc_notify("errors", f"⚠️ Не смог отправить отчёт о звёздах: {type(e).__name__}: {e}")
+
+    def daily_report_due(self):
+        """True раз в сутки, когда наступает 22:00 по часовому поясу аккаунта (настройка timezone)."""
+        n = self.now()
+        if n.hour != 22:
+            return False
+        today = n.strftime("%Y-%m-%d")
+        if self.cfg.get("_last_report_date") == today:
+            return False
+        self.cfg["_last_report_date"] = today
+        self.save_cb()
+        return True
 
 
 class GateMixin:
@@ -1994,6 +2120,7 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin, StarsMixin):
             self.client.add_event_handler(self.on_outgoing, events.NewMessage(outgoing=True))
             self.client.add_event_handler(self.on_user_update, events.UserUpdate())
             self.client.add_event_handler(self.bc_on_deleted, events.MessageDeleted())
+            self.client.add_event_handler(self.on_raw_gift, events.Raw())
             self.bc_watch = asyncio.create_task(self.bc_watcher())
             self.on_status("running")
             self.maint = asyncio.create_task(self.maintenance_loop())
@@ -2890,6 +3017,8 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin, StarsMixin):
                 if self.cfg.get("stars_enabled") and self.cfg.get("stars_post") and now - self.last_stars > 3600:
                     self.last_stars = now
                     self.bg_task(self.send_hourly_stars())
+                if self.daily_report_due():
+                    self.bg_task(self.send_daily_report())
                 if self.cfg.get("memory_enabled", True) and self.memory_due():
                     (self.dir / "memory" / "_last.txt").write_text(str(time.time()), encoding="utf-8")
                     self.bg_task(self.compile_all())
@@ -3721,10 +3850,28 @@ class Engine(AdminMixin, BroadcastMixin, LongTextMixin, GateMixin, StarsMixin):
                     a["text"] = pat.sub("", a["text"])
         return actions, skipped, raw
 
-    async def on_incoming(self, event):
-        if event.is_private and getattr(event.message, "action", None) is not None:
-            self.bg_task(self.handle_gift_action(event))
+    async def on_raw_gift(self, update):
+        # Подарок приходит как служебное сообщение (MessageService с действием MessageActionStarGift), а не
+        # обычное текстовое - events.NewMessage(incoming=True), на котором висит on_incoming, такие сообщения
+        # Telethon вообще не доставляет (строит события только для обычных Message). Поэтому подарки ловим
+        # отдельно через сырые апдейты, иначе handle_gift_action никогда не вызывался бы.
+        try:
+            from telethon.tl.types import (UpdateNewMessage, UpdateNewChannelMessage, MessageService,
+                                            MessageActionStarGift, PeerUser)
+        except ImportError:
             return
+        if not isinstance(update, (UpdateNewMessage, UpdateNewChannelMessage)):
+            return
+        msg = getattr(update, "message", None)
+        if not isinstance(msg, MessageService) or not isinstance(getattr(msg, "action", None), MessageActionStarGift):
+            return
+        peer = getattr(msg, "peer_id", None)
+        if not isinstance(peer, PeerUser):
+            return  # дарят только в личных чатах - групповых/канальных подарков не бывает
+        fake_event = types.SimpleNamespace(message=msg, chat_id=peer.user_id, is_private=True)
+        self.bg_task(self.handle_gift_action(fake_event))
+
+    async def on_incoming(self, event):
         if not event.is_private:
             m_ = event.message
             if getattr(m_, "mentioned", False) or getattr(m_, "is_reply", False):
@@ -4419,6 +4566,7 @@ class App:
                      lambda st, aid=aid: self.state.__setitem__(aid, st))
         eng.save_cb = lambda: save_cfg(cfg, self.adir(aid))
         eng.loop = asyncio.get_running_loop()
+        eng.app = self
         self.eng[aid] = eng
         self.state[aid] = "connecting"
         self.tasks[aid] = asyncio.create_task(self._guard(aid, eng))
