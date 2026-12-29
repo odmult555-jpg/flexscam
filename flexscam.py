@@ -4523,7 +4523,9 @@ class App:
     async def sync_one_folder(self, main, sub, sub_aid, f):
         """Общая папка f главного аккаунта -> sub: вступает в недостающие группы/каналы по ссылке-приглашению на
         папку (как «Поделиться папкой» в самом Telegram) и выходит из тех, что main убрал из этой папки.
-        Личные переписки так не передаются - Telegram сам не включает их в приглашение на папку."""
+        Если на sub уже есть папка с таким же названием (в том числе сделанная вручную) - ссылка всё равно
+        накладывается на неё как обычно, никак её не оберегая. Личные переписки так не передаются - Telegram
+        сам не включает их в приглашение на папку."""
         from telethon import utils
         from telethon.tl import functions
         export_fn = getattr(functions.chatlists, "ExportChatlistInviteRequest", None)
@@ -4541,6 +4543,9 @@ class App:
             raise RuntimeError(f"в папке есть исключённые чаты ({len(f.exclude_peers)}) - Telegram не даёт "
                                 "поделиться папкой с исключениями; уберите их в настройках папки (раздел "
                                 "«Исключённые чаты»), оставив только «Выбранные чаты»")
+
+        already_synced = title in (sub.cfg.get("_folder_sync") or {})
+
         invites = main.cfg.setdefault("_folder_invites", {})
         # кэш ссылки храним по названию папки, а не по f.id: после первого экспорта Telegram иногда отдаёт
         # папку в другом представлении (DialogFilterChatlist) и может вернуть её с другим id при следующей
@@ -4604,9 +4609,7 @@ class App:
         # Telegram возвращает два разных типа ответа: если аккаунт ещё ни разу не вступал по этой ссылке -
         # ChatlistInvite с полем "peers" (весь список целиком); если уже вступал хотя бы в один чат из неё -
         # ChatlistInviteAlready, где вместо "peers" два отдельных списка: "missing_peers" (ещё не вступил) и
-        # "already_peers" (уже состоит). Раньше код смотрел только на "peers"/"chats" и для второго типа видел
-        # только недостающие чаты, из-за чего папка "копировалась не полностью", а уже полученные чаты на
-        # следующих часах ошибочно считались убранными из папки и бот из них выходил.
+        # "already_peers" (уже состоит).
         if type(check).__name__ == "ChatlistInviteAlready":
             missing_peers = list(getattr(check, "missing_peers", None) or [])
             already_peers = list(getattr(check, "already_peers", None) or [])
@@ -4628,7 +4631,10 @@ class App:
             except Exception:
                 pass
         joined_now = 0
-        if to_join:
+        # Join нужно вызвать не только когда есть, что добавить, но и один раз при первой синхронизации этой
+        # папки - иначе, если у sub и так уже есть все чаты из папки (to_join пуст), сама папка на этом
+        # аккаунте никогда не появится, хотя чаты уже есть (ровно то, на что жаловались)
+        if to_join or not already_synced:
             await sub.client(join_fn(slug=slug, peers=to_join))
             joined_now = len(to_join)
 
@@ -4654,7 +4660,7 @@ class App:
 
     async def hourly_sync(self):
         """Раз в час: переносит с главного аккаунта на остальные настройки звёзд/подарков и одноимённые папки
-        чатов (с реальным вступлением/выходом из групп и каналов, а не только списком в настройках)."""
+        чатов (с реальным вступлением/выходом из групп и каналов по ссылке-приглашению на папку)."""
         shared_keys = ("stars_post", "stars_enabled", "gifts_auto_sell")
         while True:
             try:
