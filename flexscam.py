@@ -4556,7 +4556,9 @@ class App:
             ok_peers, bad = [], []
             for p in all_peers:
                 try:
-                    await main.client.get_input_entity(p)
+                    # get_input_entity может ответить из локального кэша, не проверяя доступ на сервере -
+                    # поэтому реально "простукиваем" чат запросом истории: он точно упадёт, если доступа уже нет
+                    await main.client.get_messages(p, limit=1)
                     ok_peers.append(p)
                 except Exception as e:
                     nm = None
