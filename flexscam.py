@@ -453,7 +453,10 @@ ADMIN_HELP = """Команды (пишите их в «Избранное» ил
 /add — режим добавления: всё присланное попадёт в пул, в конце /done
 /list — пул, /del N — убрать №N, /clear — очистить
 /rstart — запустить, /rstop — остановить, /rstatus — состояние
-/rallstart — запустить рассылку сразу на всех аккаунтах (можно написать с любого)
+Любую из команд рассылки выше можно выполнить сразу на всех аккаунтах: добавьте "all" (после "r", если
+оно есть первым): /rallstart, /rallstop, /rallstatus, /rallset …, /rallchats, /rallfolders, /alladd,
+/alldone, /alllist, /alldel, /allclear, /allallow, /alldisallow, /allallowed, /allnotify — можно написать
+с любого аккаунта, выполнится на всех сразу.
 /allow ID, /disallow ID, /allowed — кто ещё может управлять рассылкой (в личке)
 
 ЧАТЫ (группы)
@@ -935,6 +938,8 @@ class AdminMixin:
                     return await self.say(chat, f"Канал покупок: {cur} (записей: {n})\n/purchases ССЫЛКА — подключить или обновить")
                 await self.say(chat, "⏳ Читаю канал покупок…")
                 await self.say(chat, await self.purchases_sync(None if arg in ("sync", "обновить") else arg))
+            elif cmd in ("allnotify", "allуведомления"):
+                await self.notify_cmd_all(chat, arg.split())
             elif cmd in ("notify", "уведомления"):
                 await self.notify_cmd(chat, arg.split())
             elif cmd == "forget":
@@ -1003,9 +1008,18 @@ BC_DEFAULTS = {
 }
 BC_TRACK_HOURS = 48    # сколько часов следим за удалением отправленных сообщений
 BC_CHECK_EVERY = 90    # как часто проверять удаления, сек
-BC_OWNER_ONLY = {"rset", "allow", "disallow", "allowed", "rallstart"}
+BC_OWNER_ONLY = {"rset", "allow", "disallow", "allowed"}
 BC_COMMANDS = {"add", "done", "list", "del", "clear", "folders", "rchats", "rset", "allow", "disallow",
-               "allowed", "rstatus", "rstart", "rstop", "rallstart"}
+               "allowed", "rstatus", "rstart", "rstop"}
+
+
+def _all_cmd_name(cmd):
+    """Имя "для всех аккаунтов сразу" этой команды: /rset -> /rallset, /rstart -> /rallstart,
+    /notify -> /allnotify и т.п."""
+    return ("r" + "all" + cmd[1:]) if cmd.startswith("r") else ("all" + cmd)
+
+
+BC_ALL_MAP = {_all_cmd_name(c): c for c in BC_COMMANDS}  # "rallset" -> "rset", "rallstart" -> "rstart", ...
 
 
 def _ftitle(f):
@@ -1422,6 +1436,8 @@ class BroadcastMixin:
 
     async def bc_cmd(self, chat, cmd, args, is_owner=True):
         """Возвращает True, если команда относится к рассылке и обработана."""
+        if cmd in BC_ALL_MAP:
+            return await self.bc_cmd_all(chat, BC_ALL_MAP[cmd], args)
         if cmd not in BC_COMMANDS:
             return False
         from telethon import utils
@@ -1504,31 +1520,47 @@ class BroadcastMixin:
                 self.bc_task.cancel()
             else:
                 await self.say(chat, "Рассылка не запущена.")
-        elif cmd == "rallstart":
-            app = getattr(self, "app", None)
-            if app is None:
-                await self.say(chat, "Не вижу остальные аккаунты - команда работает только пока запущен "
-                                      "менеджер нескольких аккаунтов.")
-            else:
-                started, already, skipped = [], [], []
-                for aid, eng in list(app.eng.items()):
-                    name = app.name(aid)
-                    if eng is None or not getattr(eng, "me_id", None):
-                        skipped.append(name)
-                    elif eng.bc_running():
-                        already.append(name)
-                    else:
-                        eng.bc_task = asyncio.create_task(eng.bc_loop())
-                        started.append(name)
-                parts = ["Рассылка на всех аккаунтах:"]
-                if started:
-                    parts.append("запущена - " + ", ".join(started))
-                if already:
-                    parts.append("уже шла - " + ", ".join(already))
-                if skipped:
-                    parts.append("пропущены (не в сети) - " + ", ".join(skipped))
-                await self.say(chat, "\n".join(parts))
         return True
+
+    async def run_on_all_accounts(self, chat, header, call):
+        """Выполняет call(eng) на каждом подключённом аккаунте, перехватывая его self.say (чтобы каждый
+        аккаунт не слал сообщения в чужой для себя чат) и собирая результат в одну сводку для chat."""
+        app = getattr(self, "app", None)
+        if app is None:
+            await self.say(chat, "Не вижу остальные аккаунты - команда работает только пока запущен "
+                                  "менеджер нескольких аккаунтов.")
+            return
+        lines = [header]
+        for aid, eng in list(app.eng.items()):
+            name = app.name(aid)
+            if eng is None or not getattr(eng, "me_id", None):
+                lines.append(f"• {name}: пропущен (не в сети)")
+                continue
+            captured = []
+            orig_say = eng.say
+
+            async def _capture(c, t, _cap=captured):
+                _cap.append(str(t))
+
+            eng.say = _capture
+            try:
+                await call(eng)
+                lines.append(f"• {name}: " + (" / ".join(captured) if captured else "готово"))
+            except Exception as e:
+                lines.append(f"• {name}: ошибка {type(e).__name__}: {e}")
+            finally:
+                eng.say = orig_say
+        await self.say(chat, "\n".join(lines))
+
+    async def bc_cmd_all(self, chat, real_cmd, args):
+        header = (f"/{real_cmd} " + " ".join(args)).strip() + " — на всех аккаунтах:"
+        await self.run_on_all_accounts(chat, header,
+                                        lambda eng: eng.bc_cmd(chat, real_cmd, list(args), is_owner=True))
+        return True
+
+    async def notify_cmd_all(self, chat, args):
+        header = (f"/notify " + " ".join(args)).strip() + " — на всех аккаунтах:"
+        await self.run_on_all_accounts(chat, header, lambda eng: eng.notify_cmd(chat, list(args)))
 
     def bc_status(self):
         s = self.bc["settings"]
